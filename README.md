@@ -154,7 +154,7 @@ import { createConfig, pagesLogout } from 'naf-auth';
 export const onRequest = (context) => pagesLogout(createConfig(context.env))(context);
 ```
 
-ثم تقرأ الصفحات المستخدم من `context.data.user`.
+ثم تقرأ الصفحات المستخدم من `context.data.user`، ومحتوى الرمز المتحقَّق منه من `context.data.claims`.
 
 #### Worker على Hono
 
@@ -166,7 +166,38 @@ app.post('/auth/logout', (c) => handleLogout(c.req.raw, c.env, createConfig(c.en
 app.use('*', (c, next) => honoMiddleware(createConfig(c.env))(c, next));
 ```
 
-ثم تقرأ المسارات المستخدم من `c.get('user')`.
+ثم تقرأ المسارات المستخدم من `c.get('user')`، ومحتوى الرمز المتحقَّق منه من `c.get('claims')`.
+
+ولأنواع TypeScript: `new Hono<{ Variables: HonoAuthVariables }>()`، و`PagesAuthData` لشكل `context.data`.
+
+#### صورة العضو في قائمة الحساب
+
+المركز يضع في الرمز المطالبة المعيارية `picture`: رابطاً مطلقاً إلى صورة العضو، وتغيب حين لا صورة له. والوسيط يمرّرها مع بقية المطالبات المتحقَّق منها، فتأخذها المنصة من هناك.
+
+**لا تُخزَّن في جدول الأعضاء.** الرمز يتجدّد كل ربع ساعة، فتصل الصورة الجديدة مع التجديد. ونسخةٌ في الجدول تتقادم ولا يحدّثها شيء.
+
+السطور التي تحتاجها المنصة سطران: واجهة بيانات القارئ تعيد `picture`، والواجهة تمرّرها إلى `AccountMenu` من `naf-ui` في الخاصية `avatarUrl`.
+
+واجهة بيانات القارئ — Pages Functions، مثلاً `functions/api/me.js`:
+
+```js
+export const onRequest = ({ data }) =>
+  Response.json({ ...data.user, picture: data.claims?.picture ?? null });
+```
+
+أو في Hono:
+
+```js
+app.get('/api/me', (c) => c.json({ ...c.get('user'), picture: c.get('claims')?.picture ?? null }));
+```
+
+والواجهة:
+
+```jsx
+<AccountMenu avatarUrl={me.picture ?? undefined} /* …بقية الخصائص كما هي */ />
+```
+
+وحين تغيب الصورة تبقى `avatarUrl` غير معرَّفة، ولا تضع المنصة صورةً افتراضية من عندها.
 
 #### صفحة `/denied`
 

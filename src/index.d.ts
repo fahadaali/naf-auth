@@ -22,6 +22,8 @@ export interface Claims {
   exp: number;
   name?: string;
   email?: string;
+  /** رابط مطلق إلى صورة العضو في المركز. يغيب حين لا صورة له. */
+  picture?: string;
   iat?: number;
   [key: string]: unknown;
 }
@@ -76,6 +78,20 @@ export function deniedResponse(request: Request, config: AuthConfig, reason: str
 
 /** هل الطلب تنقّلٌ يعرض صفحة؟ `Sec-Fetch-Mode` ثم `Accept` ثم `apiPrefixes`. */
 export function wantsDocument(request: Request, url: URL, config: AuthConfig): boolean;
+/** ما يضعه `pagesMiddleware` في `context.data` على طلبٍ محميّ مرّ. */
+export interface PagesAuthData {
+  user?: NonNullable<AuthResult['user']>;
+  /** محتوى الرمز المتحقَّق منه في هذا الطلب — ومنه `picture`. */
+  claims?: Claims;
+}
+
+/** متغيّرات Hono التي يضعها `honoMiddleware`: `c.get('user')` و`c.get('claims')`.
+ *  تُمرَّر في `new Hono<{ Variables: HonoAuthVariables }>()`. */
+export interface HonoAuthVariables {
+  user: NonNullable<AuthResult['user']>;
+  claims: Claims;
+}
+
 export function pagesMiddleware(config: AuthConfig): (context: any) => Promise<Response>;
 export function honoMiddleware(config: AuthConfig): (c: any, next: () => Promise<void>) => Promise<Response | void>;
 

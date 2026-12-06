@@ -179,3 +179,19 @@ test('الاستقبال يحفظ رمز التجديد في الجلسة لا �
   const record = [...kv.store.entries()].find(([k]) => k.startsWith('sess:'));
   assert.equal(JSON.parse(record[1]).refresh, 'R'.repeat(43));
 });
+
+test('الصورة الجديدة تصل مع التجديد — لا تُخزَّن في جدول الأعضاء', async () => {
+  const { kv, env, config } = setup();
+  await expiredSession(kv, { refresh: 'r'.repeat(43) });
+
+  const picture = 'https://app.naflaw.sa/api/avatars/new.png';
+  const fresh = await token({ picture });
+  await withFetch(
+    { '/api/refresh': () => Response.json({ token: fresh, expiresIn: 900, refreshExpiresIn: 7776000 }) },
+    async () => {
+      const { claims, response } = await authenticate(apiReq('naf_sid=s1'), env, config);
+      assert.equal(response, undefined);
+      assert.equal(claims.picture, picture);
+    },
+  );
+});
