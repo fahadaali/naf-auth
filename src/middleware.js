@@ -279,12 +279,18 @@ export async function authenticate(request, env, config) {
   };
 }
 
-/** غلاف Pages Functions — يُستعمل في `functions/_middleware.js`. */
+/** غلاف Pages Functions — يُستعمل في `functions/_middleware.js`.
+ *
+ * يضع المستخدم في `context.data.user`، ومحتوى الرمز المتحقَّق منه في
+ * `context.data.claims` — منه تأخذ المنصة `picture` والاسم والبريد بدل أن
+ * تفكّ الرمز بنفسها بلا تحقّق. والصورة لا تُخزَّن في جدول الأعضاء: الرمز
+ * يتجدّد كل ربع ساعة، فتصل الصورة الجديدة مع التجديد. */
 export function pagesMiddleware(config) {
   return async (context) => {
     const result = await authenticate(context.request, context.env, config);
     if (result.response) return result.response;
     if (result.user) context.data.user = result.user;
+    if (result.claims) context.data.claims = result.claims;
     return context.next();
   };
 }
@@ -295,6 +301,8 @@ export function honoMiddleware(config) {
     const result = await authenticate(c.req.raw, c.env, config);
     if (result.response) return result.response;
     if (result.user) c.set('user', result.user);
+    // كـ`context.data.claims` في غلاف Pages — انظر التعليق هناك.
+    if (result.claims) c.set('claims', result.claims);
     await next();
   };
 }

@@ -8,7 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createConfig } from '../src/index.js';
-import { authenticate, isPublicPath } from '../src/middleware.js';
+import { authenticate, honoMiddleware, isPublicPath, pagesMiddleware } from '../src/middleware.js';
 import { handleCallback, reportAccessChange } from '../src/callback.js';
 import { getMember, upsertMember } from '../src/store.js';
 import { sha256Hex, sessionKeyFor, userIndexKeyFor } from '../src/safe.js';
@@ -796,4 +796,72 @@ test('الوسيط يعيد محتوى الرمز بعد التحقق منه ف�
     assert.equal(claims.sub, 'u1');
     assert.equal(claims.aud, PLATFORM);
   });
+});
+
+// ─────────────── المطالبات في الغلافين — ومنها الصورة ───────────────
+
+const PICTURE = 'https://app.naflaw.sa/api/avatars/abc123.png';
+
+async function memberSession(kv, over = {}) {
+  await kv.put(await sessionKeyFor('s1'), JSON.stringify({ sub: 'u1', token: await token(over), exp: 0 }));
+}
+
+test('غلاف Pages يضع المطالبات في context.data.claims ومعها الصورة، والمستخدم كما كان', async () => {
+  const { kv, env, config } = setup({ member: { id: 'u1', role: 'admin', is_active: 1, perms: null } });
+  await memberSession(kv, { picture: PICTURE });
+
+  await withFetch({}, async () => {
+    const context = { request: req('/posts', 'naf_sid=s1'), env, data: {}, next: async () => new Response('ok') };
+    const response = await pagesMiddleware(config)(context);
+    assert.equal(await response.text(), 'ok');
+    assert.deepEqual(context.data.user, { id: 'u1', role: 'admin', perms: null });
+    assert.equal(context.data.claims.picture, PICTURE);
+    assert.equal(context.data.claims.sub, 'u1');
+  });
+});
+
+test('غلاف Hono يضع المطالبات في c.set(claims) ومعها الصورة، والمستخدم كما كان', async () => {
+  const { kv, env, config } = setup({ member: { id: 'u1', role: 'admin', is_active: 1, perms: null } });
+  await memberSession(kv, { picture: PICTURE });
+
+  await withFetch({}, async () => {
+    const vars = new Map();
+    const c = { req: { raw: req('/posts', 'naf_sid=s1') }, env, set: (k, v) => vars.set(k, v) };
+    let reached = false;
+    await honoMiddleware(config)(c, async () => {
+      reached = true;
+    });
+    assert.equal(reached, true);
+    assert.deepEqual(vars.get('user'), { id: 'u1', role: 'admin', perms: null });
+    assert.equal(vars.get('claims').picture, PICTURE);
+  });
+});
+
+test('عضو بلا صورة: المطالبات تصل وليس فيها picture', async () => {
+  const { kv, env, config } = setup({ member: { id: 'u1', role: 'admin', is_active: 1, perms: null } });
+  await memberSession(kv);
+
+  await withFetch({}, async () => {
+    const context = { request: req('/posts', 'naf_sid=s1'), env, data: {}, next: async () => new Response('ok') };
+    await pagesMiddleware(config)(context);
+    assert.equal(context.data.claims.sub, 'u1');
+    assert.equal('picture' in context.data.claims, false);
+  });
+});
+
+test('طلبٌ مردود لا يضع مطالبات في السياق', async () => {
+  const { env, config } = setup();
+  const context = { request: req('/posts'), env, data: {}, next: async () => new Response('ok') };
+  const response = await pagesMiddleware(config)(context);
+  assert.equal(response.status, 302);
+  assert.equal(context.data.claims, undefined);
+  assert.equal(context.data.user, undefined);
+});
+
+test('المسار العام لا يضع مطالبات في السياق', async () => {
+  const { env, config } = setup();
+  const context = { request: req('/auth/callback'), env, data: {}, next: async () => new Response('ok') };
+  const response = await pagesMiddleware(config)(context);
+  assert.equal(await response.text(), 'ok');
+  assert.equal(context.data.claims, undefined);
 });
