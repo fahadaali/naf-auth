@@ -849,6 +849,32 @@ test('عضو بلا صورة: المطالبات تصل وليس فيها pictur
   });
 });
 
+test('المظهر يصل في المطالبات كما وضعه المركز، بلا تحليل', async () => {
+  const { kv, env, config } = setup({ member: { id: 'u1', role: 'admin', is_active: 1, perms: null } });
+  // قيمةٌ معتمة عمداً: شكلها في عقد naf-appearance، والوسيط لا يعرفه ولا يفحصه.
+  const appearance = { opaque: 'كما هو' };
+  await memberSession(kv, { appearance });
+
+  await withFetch({}, async () => {
+    const context = { request: req('/posts', 'naf_sid=s1'), env, data: {}, next: async () => new Response('ok') };
+    await pagesMiddleware(config)(context);
+    assert.deepEqual(context.data.claims.appearance, appearance);
+    assert.deepEqual(context.data.user, { id: 'u1', role: 'admin', perms: null });
+  });
+});
+
+test('رمزٌ قديم بلا مظهر: appearance غير معرَّف بلا خطأ', async () => {
+  const { kv, env, config } = setup({ member: { id: 'u1', role: 'admin', is_active: 1, perms: null } });
+  await memberSession(kv);
+
+  await withFetch({}, async () => {
+    const context = { request: req('/posts', 'naf_sid=s1'), env, data: {}, next: async () => new Response('ok') };
+    const response = await pagesMiddleware(config)(context);
+    assert.equal(await response.text(), 'ok');
+    assert.equal(context.data.claims.appearance, undefined);
+  });
+});
+
 test('طلبٌ مردود لا يضع مطالبات في السياق', async () => {
   const { env, config } = setup();
   const context = { request: req('/posts'), env, data: {}, next: async () => new Response('ok') };
