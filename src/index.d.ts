@@ -24,6 +24,9 @@ export interface Claims {
   email?: string;
   /** رابط مطلق إلى صورة العضو في المركز. يغيب حين لا صورة له. */
   picture?: string;
+  /** مظهر العضو كما يضعه المركز. لا يحلّله naf-auth: تمرّره المنصة كما هو إلى
+   *  `parseAppearance` من `naf-appearance` في السجلّ. يغيب من رمزٍ أقدم منه. */
+  appearance?: unknown;
   iat?: number;
   [key: string]: unknown;
 }
