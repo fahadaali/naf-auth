@@ -127,6 +127,11 @@ async function bindHash() {
 /** طلبُ استقبالٍ يحمل كوكي الربط. */
 const boundReq = (path) => req(path, `naf_sid_bind=${BIND_NONCE}`);
 
+/** طلبُ استقبالٍ أُعيد مرّةً بعد فشل: يحمل كوكي الحارس، فلا إعادة ثانية. */
+const RETRY = 'naf_sid_retry=1';
+const retriedReq = (path, { bound = true } = {}) =>
+  req(path, bound ? `naf_sid_bind=${BIND_NONCE}; ${RETRY}` : RETRY);
+
 /** ردُّ مبادلةٍ يحمل التجزئة المطابقة. */
 async function boundToken(over = {}) {
   return Response.json({ token: await token(), next: '/', bind: await bindHash(), ...over });
@@ -330,9 +335,9 @@ test('الاستقبال بلا رمز يعيد التحويل إلى المرك
   assert.match(res.headers.get('location'), new RegExp(`^${ISSUER}/go/`));
 });
 
-test('الاستقبال بلا حالة يُرفض', async () => {
+test('الاستقبال بلا حالة يُرفض بعد الإعادة الواحدة', async () => {
   const { env, config } = setup();
-  const res = await handleCallback(boundReq('/auth/callback?code=c1'), env, config);
+  const res = await handleCallback(retriedReq('/auth/callback?code=c1'), env, config);
   assert.equal(res.headers.get('location'), '/denied?r=bad_state');
 });
 
@@ -361,8 +366,13 @@ test('استقبالٌ بتجزئةٍ لا يملك متصفّحُه سرَّه�
   });
 
   await withFetch({ '/api/token': async () => await boundToken() }, async () => {
-    // متصفّح الضحية: لا كوكي ربط فيه، والرمز صدر لمتصفّح المهاجم.
-    const res = await handleCallback(req('/auth/callback?code=c1&state=s'), env, config);
+    // متصفّح الضحية: لا كوكي ربط فيه، والرمز صدر لمتصفّح المهاجم. وقد
+    // أُعيد مرّةً فعلاً — والإعادة الأولى مختبرة وحدها أدناه.
+    const res = await handleCallback(
+      retriedReq('/auth/callback?code=c1&state=s', { bound: false }),
+      env,
+      config,
+    );
 
     assert.equal(res.headers.get('location'), '/denied?r=bad_state');
     assert.equal(
@@ -381,7 +391,7 @@ test('استقبالٌ بتجزئةٍ تخالف سرَّ الكوكي يُرد�
   await withFetch(
     { '/api/token': async () => await boundToken({ bind: 'f'.repeat(64) }) },
     async () => {
-      const res = await handleCallback(boundReq('/auth/callback?code=c1&state=s'), env, config);
+      const res = await handleCallback(retriedReq('/auth/callback?code=c1&state=s'), env, config);
       assert.equal(res.headers.get('location'), '/denied?r=bad_state');
       assert.equal(kv.puts.some((p) => p.key.startsWith('sess:')), false);
     },
@@ -545,7 +555,7 @@ test('رفض المركز للمبادلة يعطي رمزاً عاماً ولا
   await withFetch(
     { '/api/token': () => new Response(JSON.stringify({ error: 'invalid_code' }), { status: 400 }) },
     async () => {
-      const res = await handleCallback(boundReq('/auth/callback?code=c1&state=s'), env, config);
+      const res = await handleCallback(retriedReq('/auth/callback?code=c1&state=s'), env, config);
       assert.equal(res.headers.get('location'), '/denied?r=auth_failed');
     },
   );
@@ -556,9 +566,155 @@ test('بلا سرّ لا تقع المبادلة أصلاً', async () => {
   const { env, config } = setup({ secret: null });
 
   await withFetch({}, async (calls) => {
-    const res = await handleCallback(boundReq('/auth/callback?code=c1&state=s'), env, config);
+    const res = await handleCallback(retriedReq('/auth/callback?code=c1&state=s'), env, config);
     assert.equal(res.headers.get('location'), '/denied?r=auth_failed');
     assert.equal(calls.length, 0, 'لا طلب يحمل سرّاً مفقوداً');
+  });
+});
+
+// ──────────── إعادة محاولة واحدة بعد استقبالٍ فاشل ────────────
+
+const refused = () => new Response(JSON.stringify({ error: 'invalid_code' }), { status: 400 });
+const isGuardSet = (c) => /^naf_sid_retry=1;/.test(c) && /Max-Age=120/.test(c);
+const isGuardCleared = (c) => /^naf_sid_retry=;/.test(c) && /Max-Age=0/.test(c);
+
+test('فشل المبادلة بلا حارس: تحويلٌ إلى المركز بربطٍ جديد وكوكي حارس', async () => {
+  const { kv, env, config } = setup();
+  const errors = [];
+  config.onError = (code) => errors.push(code);
+
+  await withFetch({ '/api/token': refused }, async () => {
+    const res = await handleCallback(boundReq('/auth/callback?code=c1&state=s'), env, config);
+
+    assert.equal(res.status, 302);
+    const location = new URL(res.headers.get('location'));
+    assert.equal(location.origin + location.pathname, `${ISSUER}/go/${PLATFORM}`);
+
+    const cookies = res.headers.getSetCookie();
+    const bindCookie = cookies.find((c) => /^naf_sid_bind=[^;]/.test(c));
+    assert.ok(bindCookie, 'سرّ ربطٍ جديد');
+    const nonce = decodeURIComponent(bindCookie.match(/naf_sid_bind=([^;]+)/)[1]);
+    assert.notEqual(nonce, BIND_NONCE, 'لا يُعاد السرّ القديم');
+    assert.equal(location.searchParams.get('bind'), await sha256Hex(nonce));
+
+    const guard = cookies.find(isGuardSet);
+    assert.ok(guard, 'كوكي الحارس يوضع');
+    for (const attr of ['HttpOnly', 'Secure', 'SameSite=Lax', 'Path=/']) {
+      assert.ok(guard.includes(attr), `الحارس يحمل ${attr}`);
+    }
+
+    assert.deepEqual(errors, ['exchange_failed'], 'onError يُستدعى برمز الخطأ قبل الإعادة');
+    assert.equal(kv.puts.some((p) => p.key.startsWith('sess:')), false);
+  });
+});
+
+test('فشل المبادلة بحارس: الرفض كما كان ويُمحى الحارس', async () => {
+  const { env, config } = setup();
+
+  await withFetch({ '/api/token': refused }, async () => {
+    const res = await handleCallback(retriedReq('/auth/callback?code=c1&state=s'), env, config);
+
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get('location'), '/denied?r=auth_failed');
+    assert.ok(res.headers.getSetCookie().some(isGuardCleared), 'الحارس يُمحى');
+  });
+});
+
+test('عدم مطابقة الربط بلا حارس يُعاد مرّةً — بدخول هذا المتصفّح هو', async () => {
+  const { kv, env, config } = setup({
+    member: { id: 'u1', role: 'admin', is_active: 1, perms: null },
+  });
+  const errors = [];
+  config.onError = (code) => errors.push(code);
+
+  await withFetch(
+    { '/api/token': async () => await boundToken({ bind: 'f'.repeat(64) }) },
+    async () => {
+      const res = await handleCallback(boundReq('/auth/callback?code=c1&state=s'), env, config);
+
+      const location = new URL(res.headers.get('location'));
+      assert.equal(location.origin + location.pathname, `${ISSUER}/go/${PLATFORM}`);
+      assert.ok(location.searchParams.get('bind'), 'تجزئة ربطٍ جديدة');
+
+      const cookies = res.headers.getSetCookie();
+      assert.ok(cookies.some((c) => /^naf_sid_bind=[^;]/.test(c)), 'سرّ ربطٍ جديد');
+      assert.ok(cookies.some(isGuardSet));
+      assert.deepEqual(errors, ['bind_mismatch']);
+      assert.equal(kv.puts.some((p) => p.key.startsWith('sess:')), false, 'لا تُفتح جلسة');
+    },
+  );
+});
+
+test('غياب الربط بلا حارس (متصفّح الضحية) يُعاد مرّةً ولا تُفتح جلسة المهاجم', async () => {
+  const { kv, env, config } = setup({
+    member: { id: 'u1', role: 'admin', is_active: 1, perms: null },
+  });
+
+  await withFetch({ '/api/token': async () => await boundToken() }, async () => {
+    const res = await handleCallback(req('/auth/callback?code=c1&state=s'), env, config);
+
+    assert.match(res.headers.get('location'), new RegExp(`^${ISSUER}/go/`));
+    assert.ok(res.headers.getSetCookie().some(isGuardSet));
+    assert.equal(kv.puts.some((p) => p.key.startsWith('sess:')), false);
+  });
+});
+
+test('نداء fetch إلى استقبالٍ فاشل يأخذ ٤٠٣ ولا يُعاد ولا يوضع له حارس', async () => {
+  const { env, config } = setup();
+
+  await withFetch({ '/api/token': refused }, async () => {
+    const res = await handleCallback(
+      reqWith('/auth/callback?code=c1&state=s', {
+        cookie: `naf_sid_bind=${BIND_NONCE}`,
+        mode: 'cors',
+      }),
+      env,
+      config,
+    );
+
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).reason, 'auth_failed');
+    assert.equal(res.headers.getSetCookie().some(isGuardSet), false);
+  });
+});
+
+test('الإعادة تقصد الوجهة لا مسار الاستقبال', async () => {
+  const { env, config } = setup();
+
+  await withFetch({ '/api/token': refused }, async () => {
+    const toReport = await handleCallback(
+      boundReq('/auth/callback?code=c1&state=s&next=%2Freports%2F7'),
+      env,
+      config,
+    );
+    assert.equal(new URL(toReport.headers.get('location')).searchParams.get('next'), '/reports/7');
+
+    const toCallback = await handleCallback(
+      boundReq('/auth/callback?code=c1&state=s&next=%2Fauth%2Fcallback%3Fcode%3Dold'),
+      env,
+      config,
+    );
+    const next = new URL(toCallback.headers.get('location')).searchParams.get('next');
+    assert.ok(
+      next === null || !next.startsWith('/auth/callback'),
+      `الوجهة يجب ألّا تكون مسار الاستقبال: ${next}`,
+    );
+  });
+});
+
+test('الاستقبال الناجح يمحو الحارس مع كوكي الربط', async () => {
+  const { env, config } = setup({
+    member: { id: 'u1', role: 'admin', is_active: 1, perms: null },
+  });
+
+  await withFetch({ '/api/token': async () => await boundToken() }, async () => {
+    const res = await handleCallback(retriedReq('/auth/callback?code=c1&state=s'), env, config);
+    const cookies = res.headers.getSetCookie();
+
+    assert.equal(res.headers.get('location'), '/');
+    assert.ok(cookies.some((c) => /^naf_sid=/.test(c)), 'الجلسة تُفتح');
+    assert.ok(cookies.some((c) => /^naf_sid_bind=;/.test(c) && /Max-Age=0/.test(c)));
+    assert.ok(cookies.some(isGuardCleared), 'والحارس يُمحى');
   });
 });
 

@@ -12,7 +12,7 @@ import {
   sha256Hex,
   timingSafeEqual,
 } from './safe.js';
-import { bindCookieName, deniedResponse, startLogin } from './middleware.js';
+import { bindCookieName, deniedResponse, startLogin, wantsDocument } from './middleware.js';
 import { upsertMember } from './store.js';
 import { verifyToken } from './verify.js';
 import { sessionLifetime } from './refresh.js';
@@ -157,6 +157,87 @@ function clearBindCookie(config) {
 }
 
 /**
+ * كوكي الحارس: يقول إن هذا المتصفّح أُعيد إلى المركز مرّةً بعد استقبالٍ
+ * فاشل، فلا يُعاد ثانيةً. اسمه مشتقٌّ من اسم كوكي الجلسة كالربط.
+ *
+ * وعمره دقيقتان: يكفي لفّةً واحدة إلى المركز والعودة منه، ولا يبقى
+ * فيمنع إعادةً مشروعة في دخولٍ لاحق.
+ */
+function retryCookieName(config) {
+  return `${config.cookieName}_retry`;
+}
+
+function setRetryCookie(config) {
+  return `${retryCookieName(config)}=1; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=120`;
+}
+
+function clearRetryCookie(config) {
+  return `${retryCookieName(config)}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
+}
+
+/**
+ * بدء الدخول من جديد نحو **الوجهة المقصودة** لا من مسار الاستقبال.
+ *
+ * `startLogin` يشتقّ `next` من عنوان الطلب الذي يصله، وعنوانُ طلب
+ * الاستقبال هو `‎/auth/callback?code=…` برمزٍ استُهلك أو فشل. فلو مرّرناه
+ * كما هو لعادت الوجهة إليه، فيُحوَّل صاحبُه بعد دخولٍ تمّ إلى مسار
+ * استقبالٍ برمزٍ ميّت — فيفشل ويقرأ رفضاً بلا سبب.
+ *
+ * فيُبنى طلبٌ عنوانُه الوجهة: ما وصل في `next` إن كان سليماً، وإلا الجذر.
+ * ومسارُ الاستقبال ليس وجهةً في أي حال — هو محطّة لا صفحة.
+ */
+function restartTowardIntended(request, url, env, config) {
+  const intended = safeNext(url.searchParams.get('next'));
+  const restart = new URL(request.url);
+  restart.search = '';
+  if (intended !== '/' && !intended.startsWith(url.pathname)) {
+    const parsed = new URL(intended, url.origin);
+    restart.pathname = parsed.pathname;
+    restart.search = parsed.search;
+  } else {
+    restart.pathname = '/';
+  }
+  return startLogin(new Request(restart, request), env, config);
+}
+
+/**
+ * استقبالٌ فاشل: إعادةُ محاولةٍ واحدة تلقائية، ثم الرفض.
+ *
+ * يفشل الاستقبال أكثرَ ما يفشل بلا ذنبٍ من صاحبه: رابطُ `‎/auth/callback`
+ * قديم يعيد المتصفّح فتحه من السجلّ أو من استعادة التبويبات — والرمز
+ * يُستهلك مرّة خلال ستين ثانية — أو بطءُ المركز، أو تبويبان بدآ الدخول معاً
+ * فتبدّل كوكي الربط. وجلسةُ المركز قائمة في الغالب، فبدءُ الدخول من جديد
+ * ينجح ولا يرى صاحبُه إلا تحويلتين، بدل صفحة رفضٍ بلا مخرج.
+ *
+ * **ولا تُضعف الإعادةُ حمايةَ تثبيت الجلسة.** الرمز الفاشل لا يُعاد
+ * استعماله: المتصفّح يبدأ دخولَه **هو** بـ`startLogin`، بسرّ ربطٍ جديد في
+ * كوكيه وتجزئةٍ جديدة إلى المركز. فمتصفّحُ ضحيةٍ دُفع إلى رابط المهاجم
+ * لا يُفتح له إلا جلسةُ صاحبه بعد دخوله هو — لا جلسةُ المهاجم.
+ *
+ * ومرّةً واحدة لا تتكرّر: كوكي الحارس يُوضع مع الإعادة، فإن عاد الاستقبال
+ * فاشلاً وهو قائم كان الرفض كما كان، ويُمحى الحارس.
+ *
+ * والطلب غير التنقّلي (`fetch`) لا يُعاد: تحويلةٌ إلى المركز لا تنفعه،
+ * فيبقى ردّه `JSON` ٤٠٣ كما كان.
+ */
+async function failedCallback(request, url, env, config, reason, denyCookies = []) {
+  const canRetry =
+    wantsDocument(request, url, config) && !readCookie(request, retryCookieName(config));
+
+  if (canRetry) {
+    const restarted = await restartTowardIntended(request, url, env, config);
+    // `append` لا `set`: ردّ `startLogin` يحمل كوكي الربط الجديد.
+    restarted.headers.append('set-cookie', setRetryCookie(config));
+    return restarted;
+  }
+
+  const denied = deniedResponse(request, config, reason);
+  for (const cookie of denyCookies) denied.headers.append('set-cookie', cookie);
+  denied.headers.append('set-cookie', clearRetryCookie(config));
+  return denied;
+}
+
+/**
  * مسار الاستقبال.
  *
  * لا حالة عابرة محلية: المركز يولّد `state` ويخزّنه مع رمز العبور، ثم
@@ -164,7 +245,8 @@ function clearBindCookie(config) {
  * لا يعرفها المركز ولا يعيدها لا تضيف تحقّقاً — تُسقط الدخول وحسب.
  *
  * ورمز العبور يُستهلك مرة واحدة خلال ستين ثانية، فلا إعادة محاولة به:
- * محاولةٌ ثانية بالرمز نفسه تفشل حتماً.
+ * محاولةٌ ثانية بالرمز نفسه تفشل حتماً. والإعادة عند الفشل بدءُ دخولٍ جديد
+ * برمزٍ جديد — مرّةً واحدة — انظر `failedCallback`.
  *
  * يعيد `Response` دائماً.
  */
@@ -197,7 +279,8 @@ export async function handleCallback(request, env, config) {
   }
 
   // بلا حالة لا مبادلة: المركز يرسلهما معاً، وغيابها يعني رابطاً مركّباً.
-  if (!state) return deniedResponse(request, config, config.reasons.badState);
+  // ويُعاد التنقّلُ مرّةً من أوّله قبل الرفض — انظر `failedCallback`.
+  if (!state) return failedCallback(request, url, env, config, config.reasons.badState);
 
   try {
     const exchanged = await exchangeCode(code, state, env, config);
@@ -209,36 +292,21 @@ export async function handleCallback(request, env, config) {
 
     if (binding === 'missing' || binding === 'mismatch') {
       if (config.onError) config.onError(`bind_${binding}`, new AuthError(`bind_${binding}`));
-      const denied = deniedResponse(request, config, config.reasons.badState);
-      // ويُمحى الكوكي: سرٌّ أُخفق في مطابقته لا يُعاد استعماله.
-      denied.headers.append('set-cookie', clearBindCookie(config));
-      return denied;
+      /* إعادةٌ واحدة ثم الرفض — انظر `failedCallback`. والإعادة تبدأ دخولَ
+         هذا المتصفّح هو بسرٍّ جديد يحلّ محلّ القديم في الكوكي نفسه، فالرمز
+         المردود لا يُفتح به شيء. وعند الرفض يُمحى الكوكي: سرٌّ أُخفق في
+         مطابقته لا يُعاد استعماله. */
+      return failedCallback(request, url, env, config, config.reasons.badState, [
+        clearBindCookie(config),
+      ]);
     }
 
     if (binding === 'unbound') {
       /* دخولٌ بدأ من شبكة المركز. يُعاد البدء ليُولَّد له سرّ ربط — لفّةٌ
          واحدة، وجلسةُ المركز قائمة فلا يرى صاحبُها إلا تحويلتين.
-
-         والبدء يقع من **الوجهة المقصودة** لا من مسار الاستقبال:
-         `startLogin` يشتقّ `next` من عنوان الطلب الذي يصله، وعنوانُ هذا
-         الطلب هو `‎/auth/callback?code=…` برمزٍ استُهلك توّاً. فلو مرّرناه
-         كما هو لعادت الوجهة إليه، فيُحوَّل صاحبُه بعد دخولٍ تمّ إلى مسار
-         استقبالٍ برمزٍ ميّت — فيفشل ويقرأ رفضاً بلا سبب.
-
-         فيُبنى طلبٌ عنوانُه الوجهة: ما وصل في `next` إن كان سليماً، وإلا
-         الجذر. ومسارُ الاستقبال ليس وجهةً في أي حال — هو محطّة لا صفحة. */
-      const intended = safeNext(url.searchParams.get('next'));
-      const restart = new URL(request.url);
-      restart.search = '';
-      if (intended !== '/' && !intended.startsWith(url.pathname)) {
-        const parsed = new URL(intended, url.origin);
-        restart.pathname = parsed.pathname;
-        restart.search = parsed.search;
-      } else {
-        restart.pathname = '/';
-      }
-
-      return startLogin(new Request(restart, request), env, config);
+         والبدء من الوجهة المقصودة لا من مسار الاستقبال — انظر
+         `restartTowardIntended`. */
+      return restartTowardIntended(request, url, env, config);
     }
 
     // التحقق الكامل: التوقيع و `iss` و `aud` و `exp` معاً.
@@ -318,18 +386,21 @@ export async function handleCallback(request, env, config) {
        لأن القيمة تعود من المركز كذلك. */
     const next = resolved === url.pathname ? '/' : resolved;
 
-    /* كوكيّان في ردٍّ واحد: الجلسة تُفتح، وسرُّ الربط يُمحى — أدّى عمله.
+    /* ثلاثة كوكيات في ردٍّ واحد: الجلسة تُفتح، وسرُّ الربط يُمحى — أدّى عمله.
        و`Headers` لا كائنٌ عادي: مفتاح `set-cookie` لا يتكرّر في كائن. */
     const headers = new Headers({ location: next, 'cache-control': 'no-store' });
     headers.append('set-cookie', sessionCookie(config.cookieName, sid, cookieMaxAge));
     headers.append('set-cookie', clearBindCookie(config));
+    // والحارس كذلك: دخولٌ تمّ، فلا يمنع إعادةً في دخولٍ لاحق.
+    headers.append('set-cookie', clearRetryCookie(config));
 
     return new Response(null, { status: 302, headers });
   } catch (err) {
     const errorCode = err instanceof AuthError ? err.code : 'callback_failed';
     if (config.onError) config.onError(errorCode, err);
-    // الرسالة للمستخدم رمز ثابت، لا تفصيل تقني.
-    return deniedResponse(request, config, config.reasons.authFailed);
+    // إعادةٌ واحدة ثم الرفض — انظر `failedCallback`. والرسالة للمستخدم
+    // رمز ثابت، لا تفصيل تقني.
+    return failedCallback(request, url, env, config, config.reasons.authFailed);
   }
 }
 
